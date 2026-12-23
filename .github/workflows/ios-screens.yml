@@ -1,0 +1,97 @@
+name: iOS workspace switcher screenshots
+
+on:
+  push:
+    branches: [thomson/ios-switcher-screens]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: iOS build and tests (same steps as iOS native checks)
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen
+      - run: xcrun swift-format lint --strict --recursive QM QMTests
+      - run: xcodegen generate
+      - name: Test on an available iPhone simulator
+        run: |
+          device=$(xcrun simctl list devices available -j |
+            jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
+          xcodebuild -project QM.xcodeproj -scheme QM -destination "id=$device" test
+  screens:
+    name: Screenshots (${{ matrix.variant }})
+    runs-on: macos-26
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, after]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+      - name: Use main's app code for the before shots
+        if: matrix.variant == 'before'
+        run: git checkout c11c06438a1131ef6f9f492aba6a3a41e42cde9e -- ios/QM ios/QMTests
+      - run: brew install xcodegen
+      - run: python3 ios/screens/prepare.py
+      - run: xcodegen generate
+        working-directory: ios
+      - name: Start mock workspaces
+        working-directory: ios/screens
+        run: |
+          sh certs.sh
+          echo "127.0.0.1 qm.acme.com qm.globex.com qm.initech.com" | sudo tee -a /etc/hosts
+          sudo dscacheutil -flushcache
+          sudo killall -HUP mDNSResponder || true
+          sudo nohup "$(which python3)" mock.py > /tmp/mock.log 2>&1 &
+          sleep 3
+          curl -sS --cacert ca.pem https://qm.acme.com/me
+      - name: Boot simulator
+        run: |
+          device=$(xcrun simctl list devices available -j | jq -r '
+            [.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))] as $all
+            | ([$all[] | select(.name | test("^iPhone [0-9]+ Pro$"))] | last) // $all[0] | .udid')
+          echo "DEVICE=$device" >> "$GITHUB_ENV"
+          xcrun simctl list devices | grep "$device"
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+          sleep 15
+          xcrun simctl keychain "$device" add-root-cert ios/screens/ca.pem
+          xcrun simctl shutdown "$device"
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+          sleep 10
+          xcrun simctl ui "$device" appearance light
+          xcrun simctl status_bar "$device" override --time 9:41 --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+      - name: Run the screenshot flow
+        working-directory: ios
+        env:
+          TEST_RUNNER_SCREENS_VARIANT: ${{ matrix.variant }}
+        run: |
+          xcodebuild -project QM.xcodeproj -scheme QM -destination "id=$DEVICE" \
+            -only-testing:QMUITests -resultBundlePath /tmp/screens.xcresult test | tail -80
+          exit "${PIPESTATUS[0]}"
+      - name: Collect screenshots
+        if: always()
+        run: |
+          mkdir -p /tmp/out/raw
+          cp ~/screens/*.png /tmp/out/ 2>/dev/null || true
+          xcrun xcresulttool export attachments --path /tmp/screens.xcresult --output-path /tmp/out/raw || true
+          cp /tmp/mock.log /tmp/out/ || true
+          ls -la /tmp/out /tmp/out/raw
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: screens-${{ matrix.variant }}
+          path: /tmp/out
